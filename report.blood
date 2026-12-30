@@ -1,0 +1,111 @@
+/// Decides what is idle and writes it for a person.
+namespace sangria
+
+pub const DAY_NS: i64 = 86_400_000_000_000
+
+/// A measured directory from an idle project.
+pub struct Row {
+    pub path: str
+    pub kind: Kind
+    pub locked: bool
+    pub idle_days: u64
+    pub size: Size
+}
+
+/// Whole days without activity. A date in the future counts as today.
+pub fn idle_days(latest_ns: i64, now_ns: i64) -> u64 {
+    if latest_ns >= now_ns { 0 } else { ((now_ns - latest_ns) / DAY_NS).to_u64() }
+}
+
+/// Idle requires having read the whole project and knowing a date.
+pub fn Project.is_idle(p: Project, now_ns: i64, days: u64) -> bool {
+    !p.incomplete && p.latest_ns > 0 && idle_days(p.latest_ns, now_ns) >= days
+}
+
+/// Measures only the directories of idle projects, largest first.
+pub fn idle_rows(s: Scan, now_ns: i64, days: u64) -> Vec<Row> needs { std.sys.Fs } {
+    let rows: Vec<Row> = []
+    for a in s.artifacts {
+        let p = s.projects.get_view(a.project)
+        if p is .Some(project) && project.is_idle(now_ns, days) {
+            rows.push(Row {
+                path: a.path.clone(), kind: a.kind, locked: a.locked,
+                idle_days: idle_days(project.latest_ns, now_ns), size: measure(a.path),
+            })
+        }
+    }
+    rows.sort_by { a, b => b.size.bytes.cmp(a.size.bytes) }
+    rows
+}
+
+/// `1.7 GB`, in decimal units like Finder shows them.
+pub fn human(bytes: u64) -> str {
+    if bytes < 1_000 { return "$bytes B" }
+    let unit: u64 = 1_000
+    let name = "KB"
+    if bytes >= 1_000_000_000 {
+        unit = 1_000_000_000
+        name = "GB"
+    } else if bytes >= 1_000_000 {
+        unit = 1_000_000
+        name = "MB"
+    }
+    let tenths = bytes / (unit / 10)
+    "${tenths / 10}.${tenths % 10} $name"
+}
+
+pub fn age(days: u64) -> str {
+    if days >= 730 { "${days / 365} years" }
+    else if days >= 60 { "${days / 30} months" }
+    else { count(days, "day", "days") }
+}
+
+/// `1 project`, `2 projects`.
+pub fn count(n: u64, one: str, many: str) -> str {
+    if n == 1 { "1 $one" } else { "$n $many" }
+}
+
+/// Right-aligns ASCII text.
+priv fn pad(s: str, width: u64) -> str {
+    let n = s.len()
+    let out = ""
+    while n < width {
+        out.push(" ")
+        n += 1
+    }
+    out.push(s)
+    out
+}
+
+/// The full report. `limit` 0 shows every row.
+pub fn render(s: Scan, rows: Vec<Row>, root: str, days: u64, limit: u64) -> str {
+    let total: u64 = 0
+    let partial = false
+    let unlocked: u64 = 0
+    for r in rows {
+        total += r.size.bytes
+        partial = partial || r.size.partial
+        if !r.locked { unlocked += 1 }
+    }
+    let out = "sangria: $root (report only, nothing is deleted)\n"
+    out.push("${count(s.projects.len(), "project", "projects")}, ")
+    out.push("${count(s.artifacts.len(), "dependency directory", "dependency directories")}, ")
+    out.push("${rows.len()} in projects idle for ${count(days, "day", "days")} or more\n\n")
+    let shown = if limit == 0 || limit > rows.len() { rows.len() } else { limit }
+    for i in 0..shown {
+        if rows.get_view(i) is .Some(r) {
+            let mark = if r.locked { " " } else { "!" }
+            out.push("${pad(human(r.size.bytes), 9)}  ${r.kind.label()}  ${pad(age(r.idle_days), 9)}  $mark ${std.path.relative(root, r.path)}\n")
+        }
+    }
+    if shown < rows.len() { out.push("  ... and ${rows.len() - shown} more (use --all)\n") }
+    if shown > 0 { out.push("\n") }
+    out.push("Reclaimable: ${human(total)}\n")
+    if partial { out.push("Some directories could not be fully measured: the total is too low.\n") }
+    if unlocked > 0 { out.push("! $unlocked without a lockfile: reinstalling may change versions.\n") }
+    if s.orphans > 0 { out.push("${s.orphans} node_modules without a package.json next to them: ignored.\n") }
+    if s.errors.len() > 0 {
+        out.push("${count(s.errors.len(), "unreadable path", "unreadable paths")}; affected projects are never treated as idle. First: ${s.errors[0]}\n")
+    }
+    out
+}

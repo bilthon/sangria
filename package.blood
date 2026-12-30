@@ -1,0 +1,5 @@
+Package {
+    name: "sangria"
+    version: "0.1.0"
+    entry: "sangria.main"
+}

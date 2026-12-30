@@ -1,0 +1,35 @@
+namespace sangria
+
+pub const VERSION: str = "sangria 0.1.0"
+
+/// Finds node_modules and target directories in idle projects. Report only: this version never deletes.
+@derive(cli.Command)
+pub struct Cli {
+    @cli.Command(short: "d", default: "180", value_name: "N", help: "Days without activity before a project counts as idle")
+    pub days: u64,
+    @cli.Command(short: "a", help: "Show every directory, not just the 25 largest")
+    pub all: bool,
+    @cli.Command(positional: true, value_name: "DIR", help: "Directory to scan (default: the current one)")
+    pub dir: Option<str>,
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    try {
+        let c = cli.parse_versioned<Cli>("sangria", VERSION, std.os.args())?
+        let root = std.sys.Fs.resolve(c.dir ?? ".")?
+        std.sys.Stdio.eprintln("Scanning $root ...")
+        let s = scan(root)?
+        let rows = idle_rows(s, std.sys.Clock.wall().ns, c.days)
+        std.sys.Stdio.write_out(render(s, rows, root, c.days, if c.all { 0 } else { 25 }))?
+        0
+    } catch {
+        cli.Usage { message, code, .. } => {
+            if code == 0 { std.sys.Stdio.write_out(message) ?? () } else { std.sys.Stdio.eprintln(message) }
+            code
+        },
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("sangria: $path: $kind")
+            1
+        },
+    }
+}

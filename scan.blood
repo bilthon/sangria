@@ -1,0 +1,206 @@
+/// The walk: finds projects, their last activity and their regenerable dependencies.
+/// Read-only: nothing in this file writes or deletes.
+namespace sangria
+
+/// What kind of regenerable directory this is.
+@derive(Copy, Eq)
+pub enum Kind { Node, Rust }
+
+pub fn Kind.label(k: Kind) -> str {
+    match k {
+        .Node => "node",
+        .Rust => "rust",
+    }
+}
+
+/// A directory that can be generated again, and the project (index into `Scan.projects`) using it.
+pub struct Artifact {
+    pub path: str
+    pub kind: Kind
+    pub project: u64
+    /// The project has a lockfile, so the same versions can be reinstalled.
+    pub locked: bool
+}
+
+/// A git repository, or the directory with the outermost manifest when there is no git.
+pub struct Project {
+    pub path: str
+    /// Time of the newest file or git ref movement (ns since 1970).
+    pub latest_ns: i64
+    /// Something could not be read: its activity is unknown, so it never counts as idle.
+    pub incomplete: bool
+}
+
+pub struct Scan {
+    pub projects: Vec<Project>
+    pub artifacts: Vec<Artifact>
+    /// Paths that could not be read.
+    pub errors: Vec<str>
+    /// `node_modules` without a `package.json` next to them: left alone.
+    pub orphans: u64
+}
+
+/// A directory to visit and what it inherits from the ones above.
+priv struct Visit {
+    path: str
+    project: Option<u64>
+    node_lock: bool
+    cargo_lock: bool
+}
+
+/// What a directory's entry names say about it.
+@derive(Copy)
+priv struct Markers {
+    git: bool = false
+    package_json: bool = false
+    cargo_toml: bool = false
+    node_lock: bool = false
+    cargo_lock: bool = false
+}
+
+priv fn markers(entries: Vec<std.sys.DirEntry>) -> Markers {
+    let m = Markers {}
+    for e in entries {
+        match e.name {
+            // In a worktree or submodule `.git` is a file.
+            ".git" => { m.git = true },
+            "package.json" => { m.package_json = true },
+            "Cargo.toml" => { m.cargo_toml = true },
+            "Cargo.lock" => { m.cargo_lock = true },
+            "package-lock.json" | "npm-shrinkwrap.json" | "yarn.lock" | "pnpm-lock.yaml" | "bun.lock" | "bun.lockb" => {
+                m.node_lock = true
+            },
+            _ => {},
+        }
+    }
+    m
+}
+
+/// Unambiguous outputs and caches: their dates are nobody's activity. `build`, `dist` and `vendor`
+/// are absent because they can hold handwritten code.
+priv fn is_cache_dir(name: str) -> bool {
+    match name {
+        ".next" | ".nuxt" | ".turbo" | ".gradle" | ".venv" | "venv" | "Pods" | ".dart_tool" | ".cxx" | "__pycache__" => true,
+        _ => false,
+    }
+}
+
+priv fn Scan.note_error(mut s: Scan, path: str, project: Option<u64>) {
+    s.errors.push(path.clone())
+    if project is .Some(i) { s.projects[i].incomplete = true }
+}
+
+/// Counts `path`'s date as project activity. A file that is already gone does not count.
+priv fn Scan.touch(mut s: Scan, project: u64, path: str) needs { std.sys.Fs } {
+    try {
+        let ns = std.sys.Fs.stat(path)?.modified.ns
+        if ns > s.projects[project].latest_ns { s.projects[project].latest_ns = ns }
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => {},
+        std.sys.IoError { .. } => s.note_error(path, .Some(project)),
+    }
+}
+
+/// Walks `root` without following symlinks or entering dependencies.
+pub fn scan(root: str) -> Scan needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = Scan { projects: [], artifacts: [], errors: [], orphans: 0 }
+    // The root itself must be readable; below it, errors are recorded.
+    let _ = std.sys.Fs.list(root)?
+    let todo: Vec<Visit> = [Visit { path: root.clone(), project: .None, node_lock: false, cargo_lock: false }]
+    while (try todo.pop()).ok() is .Some(v) {
+        let entries = try { std.sys.Fs.list(v.path)? } catch {
+            std.sys.IoError { .. } => {
+                s.note_error(v.path, v.project)
+                continue
+            },
+        }
+        let m = markers(entries)
+        let project = v.project
+        let node_lock = v.node_lock || m.node_lock
+        let cargo_lock = v.cargo_lock || m.cargo_lock
+        if m.git || (project.is_none() && (m.package_json || m.cargo_toml)) {
+            project = .Some(s.projects.len())
+            s.projects.push(Project { path: v.path.clone(), latest_ns: 0, incomplete: false })
+            // A nested repo does not inherit the outer one's lockfile.
+            node_lock = m.node_lock
+            cargo_lock = m.cargo_lock
+        }
+        for e in entries {
+            let path = std.path.join(v.path, e.name)
+            match e.kind {
+                .Dir => {
+                    if e.name == ".git" {
+                        if project is .Some(p) { s.touch(p, std.path.join(path, "logs/HEAD")) }
+                    } else if e.name == "node_modules" {
+                        if m.package_json && project is .Some(p) {
+                            s.artifacts.push(Artifact { path: move path, kind: .Node, project: p, locked: node_lock })
+                        } else {
+                            s.orphans += 1
+                        }
+                    } else if e.name == "target" && m.cargo_toml && project is .Some(p) {
+                        s.artifacts.push(Artifact { path: move path, kind: .Rust, project: p, locked: cargo_lock })
+                    } else if !is_cache_dir(e.name) {
+                        todo.push(Visit { path: move path, project, node_lock, cargo_lock })
+                    }
+                },
+                .File => {
+                    if e.name != ".DS_Store" && project is .Some(p) { s.touch(p, path) }
+                },
+                .Symlink | .Other => {},
+            }
+        }
+    }
+    s
+}
+
+/// What a directory takes up.
+@derive(Copy)
+pub struct Size {
+    /// Space that deleting it would free.
+    pub bytes: u64 = 0
+    /// Not everything could be read, so `bytes` is too low.
+    pub partial: bool = false
+}
+
+/// APFS and ext4 allocate 4 KiB blocks.
+priv const BLOCK: u64 = 4096
+
+/// Adds up the files under `root`. A file with several hard links only counts when all of them are
+/// inside `root`: with one outside (pnpm's store, for example), deleting it frees nothing.
+pub fn measure(root: str) -> Size needs { std.sys.Fs } {
+    let size = Size {}
+    let links: Map<(u64, u64), u64> = Map.new()
+    let todo: Vec<str> = [root.clone()]
+    while (try todo.pop()).ok() is .Some(dir) {
+        let entries = try { std.sys.Fs.list(dir)? } catch {
+            std.sys.IoError { .. } => {
+                size.partial = true
+                continue
+            },
+        }
+        for e in entries {
+            let path = std.path.join(dir, e.name)
+            match e.kind {
+                .Dir => todo.push(move path),
+                .File => {
+                    try {
+                        let st = std.sys.Fs.stat(path)?
+                        let used = (st.len + BLOCK - 1) / BLOCK * BLOCK
+                        if st.nlink <= 1 {
+                            size.bytes += used
+                        } else {
+                            let id = (st.dev, st.inode)
+                            let seen = (links.get(id) ?? 0) + 1
+                            if seen == st.nlink { size.bytes += used }
+                            links.insert(id, seen)
+                        }
+                    } catch {
+                        std.sys.IoError { .. } => { size.partial = true },
+                    }
+                },
+                .Symlink | .Other => {},
+            }
+        }
+    }
+    size
+}
