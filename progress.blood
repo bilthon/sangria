@@ -1,0 +1,153 @@
+/// Live feedback while sangria works: one terminal line, redrawn in place and erased at the end.
+/// `scan` and `measure` only say where they are; the layer decides what to draw and how often.
+namespace sangria
+
+/// The whole scan, as a number that divides well. How many directories there are is only known at
+/// the end, so the root is worth `WHOLE` and every directory splits its part among its children:
+/// the sum of what is finished never goes back and ends exactly at `WHOLE`.
+pub const WHOLE: u64 = 1_000_000_000_000_000_000
+
+/// Where scanning is.
+pub struct Found {
+    /// How much of `WHOLE` is finished.
+    pub done: u64 = 0
+    pub projects: u64 = 0
+    pub artifacts: u64 = 0
+    /// The directory being read, relative to the scan root.
+    pub path: str = ""
+}
+
+/// Where measuring is.
+pub struct Step {
+    /// Directories already measured, out of `total`.
+    pub done: u64
+    pub total: u64
+    /// Reclaimable bytes found so far.
+    pub bytes: u64
+    /// The directory being measured, relative to the scan root.
+    pub path: str
+}
+
+pub service Progress {
+    /// Looking for projects.
+    fn scanning(found: Found);
+    /// Adding up sizes; `extra` is what the current directory has added so far.
+    fn measuring(step: Step, extra: u64);
+    /// Erases the line, so the report starts clean.
+    fn finish();
+}
+
+/// Draws nothing: for tests, pipes and dumb terminals.
+pub layer Progress.Silent: Progress {
+    fn scanning(_found: Found) { () }
+    fn measuring(_step: Step, _extra: u64) { () }
+    fn finish() { () }
+}
+
+/// At most about 12 redraws a second: smooth, and too rare to slow the walk down.
+priv const REDRAW_NS: u64 = 80_000_000
+
+@derive(Copy)
+priv struct Drawn {
+    frame: u64
+    last_ns: Option<u64>
+}
+
+/// Draws on standard error, so standard output only ever carries the report.
+pub layer Progress.Line: Progress needs { std.sys.Stdio, std.sys.Clock, std.sys.Tty } {
+    let state: Shared<Mutex<Drawn>> = Shared.new_mutex<Drawn>(Drawn { frame: 0, last_ns: .None })
+    fn scanning(found: Found) {
+        if next_frame(state) is .Some(frame) { redraw(scan_line(frame, found, line_width())) }
+    }
+    fn measuring(step: Step, extra: u64) {
+        if next_frame(state) is .Some(frame) { redraw(measure_line(frame, step, extra, line_width())) }
+    }
+    fn finish() { redraw("") }
+}
+
+/// The frame to draw now, or `.None` when the last one is too recent.
+priv fn next_frame(state: Shared<Mutex<Drawn>>) -> Option<u64> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    Shared.with_mutex<Drawn, Option<u64>>(state) { mut d =>
+        let due = match d.last_ns {
+            .Some(last) => now >= last + REDRAW_NS,
+            .None => true,
+        }
+        if due {
+            d.last_ns = .Some(now)
+            d.frame += 1
+            .Some(d.frame)
+        } else {
+            .None
+        }
+    }
+}
+
+/// Back to the first column, the text, then erase whatever the previous frame left behind.
+priv fn redraw(line: str) needs { std.sys.Stdio } {
+    // Progress is a courtesy: a stderr that went away must not stop the scan.
+    let _ = try std.sys.Stdio.write_err_bytes("\r$line\x1b[K")
+}
+
+/// Columns a line may use. One is left free so the terminal never wraps, and it is asked on every
+/// frame so that resizing the window works.
+priv fn line_width() -> u64 needs { std.sys.Tty } {
+    // Descriptor 2 is only borrowed: `into_raw` hands it back unclosed.
+    let fd = std.os.from_raw(2)
+    let size = (try std.sys.Tty.winsize(fd)).ok()
+    let _ = std.os.into_raw(move fd)
+    if size is .Some(ws) && ws.cols > 1 { ws.cols.to_u64() - 1 } else { 79 }
+}
+
+priv fn spinner(frame: u64) -> str {
+    match frame % 4 {
+        0 => "|",
+        1 => "/",
+        2 => "-",
+        _ => "\\",
+    }
+}
+
+priv const BAR_CELLS: u64 = 20
+
+/// `[#####...............]`, with `percent` of it filled.
+priv fn bar(percent: u64) -> str {
+    let out = "["
+    for i in 0..BAR_CELLS { out.push(if i < percent * BAR_CELLS / 100 { "#" } else { "." }) }
+    out.push("]")
+    out
+}
+
+pub fn scan_line(frame: u64, found: Found, width: u64) -> str {
+    let percent = found.done / (WHOLE / 100)
+    let totals = "${count(found.projects, "project", "projects")}, ${count(found.artifacts, "dependency dir", "dependency dirs")}"
+    fit("${spinner(frame)} Scanning  ${bar(percent)} $percent%  $totals  ${found.path}", width)
+}
+
+pub fn measure_line(frame: u64, step: Step, extra: u64, width: u64) -> str {
+    let percent = if step.total == 0 { 0 } else { step.done * 100 / step.total }
+    fit("${spinner(frame)} Measuring ${bar(percent)} ${step.done}/${step.total}  ${human(step.bytes + extra)}  ${step.path}", width)
+}
+
+/// Cuts `s` to `width` columns, ending in `...` when something was cut. Control characters become
+/// `?`: a file name must not be able to move the cursor or start a new line.
+pub fn fit(s: str, width: u64) -> str {
+    let out = ""
+    let used: u64 = 0
+    // Where to cut if the text turns out not to fit.
+    let cut: u64 = 0
+    for c in s.chars() {
+        let code: u32 = c
+        // From Hangul on, characters may be two columns wide; assume they all are.
+        let columns: u64 = if code >= 0x1100 { 2 } else { 1 }
+        if used + columns > width {
+            let short = out[0..cut].clone()
+            if width >= 3 { short.push("...") }
+            return short
+        }
+        used += columns
+        if code < 0x20 || (code >= 0x7f && code < 0xa0) { out.push("?") } else { std.text.push_char(mut out, c) }
+        if used + 3 <= width { cut = out.len() }
+    }
+    out
+}

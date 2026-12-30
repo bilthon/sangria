@@ -22,17 +22,22 @@ pub fn Project.is_idle(p: Project, now_ns: i64, days: u64) -> bool {
     !p.incomplete && p.latest_ns > 0 && idle_days(p.latest_ns, now_ns) >= days
 }
 
-/// Measures only the directories of idle projects, largest first.
-pub fn idle_rows(s: Scan, now_ns: i64, days: u64) -> Vec<Row> needs { std.sys.Fs } {
+/// Measures only the directories of idle projects, largest first. `root` is only for progress.
+pub fn idle_rows(s: Scan, root: str, now_ns: i64, days: u64) -> Vec<Row> needs { std.sys.Fs, Progress } {
+    // Choosing first gives the progress bar its total.
+    let idle = [i for i in 0..s.artifacts.len() if s.projects[s.artifacts[i].project].is_idle(now_ns, days)]
     let rows: Vec<Row> = []
-    for a in s.artifacts {
-        let p = s.projects.get_view(a.project)
-        if p is .Some(project) && project.is_idle(now_ns, days) {
-            rows.push(Row {
-                path: a.path.clone(), kind: a.kind, locked: a.locked,
-                idle_days: idle_days(project.latest_ns, now_ns), size: measure(a.path),
-            })
-        }
+    let step = Step { done: 0, total: idle.len(), bytes: 0, path: "" }
+    for i in idle {
+        let path = s.artifacts[i].path.clone()
+        step.path = std.path.relative(root, path)
+        let size = measure(path, step)
+        step.done += 1
+        step.bytes += size.bytes
+        rows.push(Row {
+            path: move path, kind: s.artifacts[i].kind, locked: s.artifacts[i].locked,
+            idle_days: idle_days(s.projects[s.artifacts[i].project].latest_ns, now_ns), size,
+        })
     }
     rows.sort_by { a, b => b.size.bytes.cmp(a.size.bytes) }
     rows

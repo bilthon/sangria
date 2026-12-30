@@ -10,6 +10,9 @@ blood build -o sangria
 ./sangria ~/Development --days 365 # stricter
 ```
 
+While it works, one line on standard error shows how far it got and where it is. It is erased
+before the report, and it is not drawn when standard error is not a terminal.
+
 ## Rules
 
 - The unit is the project: the git repo or, without git, the directory with the outermost manifest.

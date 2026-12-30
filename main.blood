@@ -13,14 +13,30 @@ pub struct Cli {
     pub dir: Option<str>,
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+/// Scans, measures and answers the report. The progress line is gone by the time it returns.
+priv fn build_report(c: Cli, root: str) -> str needs { std.sys.Fs, std.sys.Clock, Progress } fails { std.sys.IoError } {
+    defer Progress.finish()
+    let s = scan(root)?
+    let rows = idle_rows(s, root, std.sys.Clock.wall().ns, c.days)
+    render(s, rows, root, c.days, if c.all { 0 } else { 25 })
+}
+
+/// A line can only be redrawn on a terminal that understands escape codes.
+priv fn can_redraw() -> bool needs { std.sys.Stdio, std.sys.Env } {
+    std.sys.Stdio.is_tty(2) && (std.sys.Env.var("TERM") ?? "dumb") != "dumb"
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Tty } {
     try {
         let c = cli.parse_versioned<Cli>("sangria", VERSION, std.os.args())?
         let root = std.sys.Fs.resolve(c.dir ?? ".")?
-        std.sys.Stdio.eprintln("Scanning $root ...")
-        let s = scan(root)?
-        let rows = idle_rows(s, std.sys.Clock.wall().ns, c.days)
-        std.sys.Stdio.write_out(render(s, rows, root, c.days, if c.all { 0 } else { 25 }))?
+        let report = if can_redraw() {
+            provide { Progress.Line } { build_report(c, root)? }
+        } else {
+            std.sys.Stdio.eprintln("Scanning $root ...")
+            provide { Progress.Silent } { build_report(c, root)? }
+        }
+        std.sys.Stdio.write_out(report)?
         0
     } catch {
         cli.Usage { message, code, .. } => {
