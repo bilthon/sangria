@@ -1,15 +1,46 @@
 # sangria
 
-Finds regenerable dependencies (`node_modules`, Rust `target`) in projects nobody has touched
-for months, tells you how much space they take, and deletes them if you ask it to.
+Bloodletting for your disk: finds `node_modules` and Rust `target` directories in projects nobody
+has touched for months, tells you how much space they take, and deletes them if you ask it to.
+
+```
+$ sangria ~/code
+sangria: /home/me/code (report only, nothing is deleted)
+8 projects, 8 dependency directories, 3 in projects idle for 180 days or more
+
+   2.1 GB  rust  14 months    old-indexer/target
+ 310.4 MB  node    2 years    landing-page/node_modules
+  54.7 MB  node    3 years  ! demo/node_modules
+
+Reclaimable: 2.4 GB
+! 1 without a lockfile: reinstalling may change versions.
+Took 412ms: scanning 58ms, measuring 354ms
+```
+
+It is written in [Blood](https://github.com/anomalyco/blood), a pre-alpha language, partly as an
+excuse to learn it. It works on macOS and Linux.
+
+## Install
+
+You need Blood 0.0.26 or later, and Clang 16 or later. Since Blood is still changing, a newer
+version may need changes here.
 
 ```sh
+git clone https://github.com/bilthon/sangria && cd sangria
+blood test
 blood build -o sangria
-./sangria ~/Development            # the 25 largest
-./sangria ~/Development --all      # everything
-./sangria ~/Development --days 365 # stricter
-./sangria ~/Development --only rust --exclude Rust/Projects/zola
-./sangria ~/Development --delete   # lists everything, then asks
+```
+
+Then put the `sangria` binary somewhere on your `PATH`.
+
+## Usage
+
+```sh
+sangria ~/code              # the 25 largest
+sangria ~/code --all        # everything
+sangria ~/code --days 365   # stricter: idle for a year
+sangria ~/code --only rust --exclude work/big-project
+sangria ~/code --delete     # lists everything, then asks
 ```
 
 While it works, one line on standard error shows how far it got and where it is. It is erased
@@ -55,5 +86,9 @@ call per file.
 
 ## Development
 
-`blood test` runs the tests against an in-memory file system.
-Tested with Blood 0.0.26.
+`blood test` runs the tests, most of them against an in-memory file system. The code that scans
+cannot delete: only functions that declare `needs { Remover }` can.
+
+## License
+
+[MIT](LICENSE)
