@@ -1,8 +1,8 @@
 namespace sangria
 
-pub const VERSION: str = "sangria 0.1.0"
+pub const VERSION: str = "sangria 0.2.0"
 
-/// Finds node_modules and target directories in idle projects. Report only: this version never deletes.
+/// Finds node_modules and target directories in idle projects, and deletes them when asked to.
 @derive(cli.Command)
 pub struct Cli {
     @cli.Command(short: "d", default: "180", value_name: "N", help: "Days without activity before a project counts as idle")
@@ -11,31 +11,100 @@ pub struct Cli {
     pub all: bool,
     @cli.Command(short: "j", value_name: "N", help: "Directories to read at once (default: one per CPU)")
     pub jobs: Option<u64>,
+    @cli.Command(value_name: "KIND", help: "Only node (node_modules) or rust (target)")
+    pub only: Option<str>,
+    @cli.Command(short: "x", value_name: "PATH", help: "Leave out everything under PATH, relative to DIR (repeatable)")
+    pub exclude: Vec<str>,
+    @cli.Command(help: "Delete what is listed, for good, after asking for confirmation")
+    pub delete: bool,
+    @cli.Command(help: "With --delete, also take directories without a lockfile (marked !)")
+    pub include_unlocked: bool,
     @cli.Command(positional: true, value_name: "DIR", help: "Directory to scan (default: the current one)")
     pub dir: Option<str>,
 }
 
+/// The kind and the paths the command line names, checked. A relative exclusion is inside `root`.
+priv fn filter_of(c: Cli, root: str) -> Filter needs { std.sys.Fs } fails { cli.Usage, std.sys.IoError } {
+    let only: Option<Kind> = .None
+    if c.only is .Some(name) {
+        if name == "node" { only = .Some(.Node) }
+        else if name == "rust" { only = .Some(.Rust) }
+        else { fail cli.refuse("sangria: --only takes node or rust, not '${printable(name)}'") }
+    }
+    let exclude: Vec<str> = []
+    for dir in c.exclude {
+        exclude.push(std.sys.Fs.resolve(if dir.starts_with("/") { dir } else { std.path.join(root, dir) })?)
+    }
+    Filter { days: c.days, only, exclude: move exclude }
+}
+
 /// What a run found and how long each part took.
 priv struct Outcome {
-    report: str
+    scan: Scan
+    rows: Vec<Row>
     scan_ns: u64
     measure_ns: u64
 }
 
 /// Scans and measures. The progress line is gone by the time it returns.
-priv fn run(c: Cli, root: str) -> Outcome
-    needs { Disk, Progress, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn look(f: Filter, root: str, workers: u64) -> Outcome
+    needs { Disk, Progress, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, cli.Usage } {
     defer Progress.finish()
-    let workers = std.num.max(c.jobs ?? std.tasks.Tasks.width(), 1)
     let start = std.sys.Clock.now()
     let s = scan(root, workers)?
-    let scanned = std.sys.Clock.now()
-    let rows = idle_rows(s, root, std.sys.Clock.wall().ns, c.days, workers)
-    let measured = std.sys.Clock.now()
-    Outcome {
-        report: render(s, rows, root, c.days, if c.all { 0 } else { 25 }),
-        scan_ns: scanned - start, measure_ns: measured - scanned,
+    if useless_exclusion(s, f) is .Some(dir) {
+        fail cli.refuse("sangria: --exclude matches no dependency directory: ${printable(dir)}")
     }
+    let scanned = std.sys.Clock.now()
+    let rows = idle_rows(s, f, root, std.sys.Clock.wall().ns, workers)
+    let measured = std.sys.Clock.now()
+    Outcome { scan: move s, rows: move rows, scan_ns: scanned - start, measure_ns: measured - scanned }
+}
+
+/// Asks, deletes and tells. Answers the exit code.
+priv fn offer_deletion(c: Cli, rows: Vec<Row>, root: str, workers: u64) -> u8
+    needs { Disk, Remover, Progress, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let targets: Vec<Row> = [r.clone() for r in rows if r.deletable(c.include_unlocked)]
+    let skipped = rows.len() - targets.len()
+    if skipped > 0 {
+        let hint = if c.include_unlocked { "" } else { " (--include-unlocked takes the ones marked !)" }
+        std.sys.Stdio.eprintln("Leaving ${count(skipped, "marked directory", "marked directories")} alone$hint.")
+    }
+    if targets.is_empty() {
+        std.sys.Stdio.eprintln("Nothing to delete.")
+        return 0
+    }
+    let bytes: u64 = 0
+    for r in targets { bytes += r.size.bytes }
+    if !confirmed(targets.len(), bytes) {
+        std.sys.Stdio.eprintln("Nothing was deleted.")
+        return 1
+    }
+    let start = std.sys.Clock.now()
+    let d = delete_all(targets, root, std.sys.Clock.wall().ns, c.days, workers)
+    Progress.finish()
+    std.sys.Stdio.write_out(render_deletion(d, root))?
+    std.sys.Stdio.eprintln("Took ${duration(std.sys.Clock.now() - start)}")
+    if d.kept.is_empty() { 0 } else { 1 }
+}
+
+priv fn run(c: Cli) -> u8
+    needs { std.sys.Fs, Disk, Remover, Progress, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, cli.Usage } {
+    // A person has to see the list and answer: a script or a pipe cannot delete.
+    if c.delete && !(std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2)) {
+        fail cli.refuse("sangria: --delete asks for confirmation, so it only runs in a terminal")
+    }
+    let root = std.sys.Fs.resolve(c.dir ?? ".")?
+    let f = filter_of(c, root)?
+    let workers = std.num.max(c.jobs ?? std.tasks.Tasks.width(), 1)
+    let o = look(f, root, workers)?
+    // What is about to be deleted is always shown whole.
+    let limit: u64 = if c.all || c.delete { 0 } else { 25 }
+    std.sys.Stdio.write_out(render(o.scan, o.rows, root, c.days, limit, c.delete))?
+    // Not part of the report: it differs on every run.
+    std.sys.Stdio.eprintln("Took ${duration(o.scan_ns + o.measure_ns)}: scanning ${duration(o.scan_ns)}, measuring ${duration(o.measure_ns)}")
+    if c.delete { offer_deletion(c, o.rows, root, workers)? } else { 0 }
 }
 
 /// A line can only be redrawn on a terminal that understands escape codes.
@@ -44,27 +113,22 @@ priv fn can_redraw() -> bool needs { std.sys.Stdio, std.sys.Env } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, Disk.Native, Columns.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, Disk.Native, Remover.Live, Columns.Live, std.tasks.PoolTasks } {
         try {
             let c = cli.parse_versioned<Cli>("sangria", VERSION, std.os.args())?
-            let root = std.sys.Fs.resolve(c.dir ?? ".")?
-            let o = if can_redraw() {
-                provide { Progress.Line } { run(c, root)? }
+            if can_redraw() {
+                provide { Progress.Line } { run(c)? }
             } else {
-                std.sys.Stdio.eprintln("Scanning $root ...")
-                provide { Progress.Silent } { run(c, root)? }
+                std.sys.Stdio.eprintln("Scanning ${printable(c.dir ?? ".")} ...")
+                provide { Progress.Silent } { run(c)? }
             }
-            std.sys.Stdio.write_out(o.report)?
-            // Not part of the report: it differs on every run.
-            std.sys.Stdio.eprintln("Took ${duration(o.scan_ns + o.measure_ns)}: scanning ${duration(o.scan_ns)}, measuring ${duration(o.measure_ns)}")
-            0
         } catch {
             cli.Usage { message, code, .. } => {
                 if code == 0 { std.sys.Stdio.write_out(message) ?? () } else { std.sys.Stdio.eprintln(message) }
                 code
             },
             std.sys.IoError { path, kind } => {
-                std.sys.Stdio.eprintln("sangria: $path: $kind")
+                std.sys.Stdio.eprintln("sangria: ${printable(path)}: $kind")
                 1
             },
         }

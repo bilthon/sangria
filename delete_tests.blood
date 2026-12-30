@@ -1,0 +1,139 @@
+namespace sangria
+
+priv fn web(name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("/d/$name/package.json", 400)?
+    put("/d/$name/yarn.lock", 400)?
+    put("/d/$name/src/app.ts", 400)?
+    put("/d/$name/node_modules/a/index.js", 400)?
+}
+
+priv fn rows_of(f: Filter) -> Vec<Row> needs { Disk, Progress, std.tasks.Tasks } fails { std.sys.IoError } {
+    idle_rows(scan("/d", 4)?, f, "/d", NOW, 4)
+}
+
+priv fn delete_now(rows: Vec<Row>) -> Deletion needs { Disk, Remover, Progress, std.tasks.Tasks } {
+    delete_all(rows, "/d", NOW, 180, 4)
+}
+
+test "deleting takes the dependencies and nothing else" {
+    provide { std.sys.MemFs, Disk.ByStat, Remover.Live, Progress.Silent, std.tasks.PoolTasks } {
+        web("one")?
+        web("two")?
+        put("/d/active/package.json", 1)?
+        put("/d/active/node_modules/a/index.js", 400)?
+        let d = delete_now(rows_of(Filter { days: 180 })?)
+        assert d.removed == 2
+        assert d.kept.is_empty()
+        for name in ["one", "two"] {
+            assert !std.sys.Fs.exists("/d/$name/node_modules")?
+            assert std.sys.Fs.read_text("/d/$name/src/app.ts")? == "content"
+            assert std.sys.Fs.exists("/d/$name/yarn.lock")?
+        }
+        assert std.sys.Fs.exists("/d/active/node_modules/a/index.js")?
+        // Having deleted is not activity, and there is nothing left to list.
+        assert rows_of(Filter { days: 180 })?.is_empty()
+    }
+}
+
+test "what changed after the report is left alone" {
+    provide { std.sys.MemFs, Disk.ByStat, Remover.Live, Progress.Silent, std.tasks.PoolTasks } {
+        for name in ["edited", "no-lock", "no-manifest", "gone", "same"] { web(name)? }
+        let rows = rows_of(Filter { days: 180 })?
+        assert rows.len() == 5
+        put("/d/edited/src/app.ts", 0)?
+        std.sys.Fs.remove("/d/no-lock/yarn.lock")?
+        std.sys.Fs.remove("/d/no-manifest/package.json")?
+        std.sys.Fs.remove_tree("/d/gone")?
+        let d = delete_now(rows)
+        assert d.removed == 1
+        assert d.kept.len() == 4
+        assert !std.sys.Fs.exists("/d/same/node_modules")?
+        for name in ["edited", "no-lock", "no-manifest"] { assert std.sys.Fs.exists("/d/$name/node_modules/a/index.js")? }
+    }
+}
+
+test "a directory swapped for a symlink is left alone, and so is its target" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, Disk.Native, Remover.Live, Progress.Silent, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sangria")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let web = std.path.join(tmp.path(), "web")
+        std.sys.Fs.make_dir_all(std.path.join(web, "node_modules/a"))?
+        std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "precious"))?
+        put_fast(std.path.join(tmp.path(), "precious/file"), "x")?
+        put_fast(std.path.join(web, "package.json"), "{}")?
+        put_fast(std.path.join(web, "yarn.lock"), "")?
+        // A symlink inside the tree is unlinked, not followed.
+        std.sys.Fs.symlink("../../precious", std.path.join(web, "node_modules/link"))?
+        let later = std.sys.Clock.wall().ns + 400 * DAY_NS
+        let rows = idle_rows(scan(tmp.path(), 2)?, Filter { days: 180 }, tmp.path(), later, 2)
+        assert rows.len() == 1
+        std.sys.Fs.rename(std.path.join(web, "node_modules"), std.path.join(web, "real"))?
+        std.sys.Fs.symlink("../precious", std.path.join(web, "node_modules"))?
+        assert delete_all(rows, tmp.path(), later, 180, 2).removed == 0
+        std.sys.Fs.remove(std.path.join(web, "node_modules"))?
+        std.sys.Fs.rename(std.path.join(web, "real"), std.path.join(web, "node_modules"))?
+        assert delete_all(rows, tmp.path(), later, 180, 2).removed == 1
+        assert std.sys.Fs.exists(std.path.join(tmp.path(), "precious/file"))?
+    }
+}
+
+test "only and exclude narrow the list" {
+    provide { std.sys.MemFs, Disk.ByStat, Progress.Silent, std.tasks.PoolTasks } {
+        web("a/b")?
+        web("a/bc")?
+        put("/d/r/Cargo.toml", 400)?
+        put("/d/r/target/x", 400)?
+        assert rows_of(Filter { days: 180 })?.len() == 3
+        let rust = rows_of(Filter { days: 180, only: .Some(.Rust) })?
+        assert rust.len() == 1 && rust[0].path == "/d/r/target"
+        // `a/bc` is not inside `a/b`.
+        let left = [r.path.clone() for r in rows_of(Filter { days: 180, only: .Some(.Node), exclude: ["/d/a/b"] })?]
+        assert left == ["/d/a/bc/node_modules"]
+        let s = scan("/d", 1)?
+        assert useless_exclusion(s, Filter { days: 180, exclude: ["/d/a", "/d/r/target"] }).is_none()
+        assert useless_exclusion(s, Filter { days: 180, exclude: ["/d/a", "/d/A/b"] }) is .Some(x) && x == "/d/A/b"
+    }
+}
+
+test "no lockfile needs permission, and keys are never deletable" {
+    provide { std.sys.MemFs, Disk.ByStat, Progress.Silent, std.tasks.PoolTasks } {
+        put("/d/loose/package.json", 400)?
+        put("/d/loose/node_modules/a/i.js", 400)?
+        put("/d/anchor/Cargo.toml", 400)?
+        put("/d/anchor/Cargo.lock", 400)?
+        put("/d/anchor/target/deploy/program-keypair.json", 400)?
+        let rows = rows_of(Filter { days: 180 })?
+        assert rows.len() == 2
+        for r in rows {
+            assert !r.deletable(false)
+            assert r.deletable(true) == r.path.contains("loose")
+        }
+    }
+}
+
+/// Refuses to delete anything called `stuck`.
+priv layer Stubborn: Remover needs { std.sys.Fs } {
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        if path.contains("stuck") { fail std.sys.IoError { kind: .Denied, path: "$path/a" } }
+        std.sys.Fs.remove_tree(path)?
+    }
+}
+
+test "one failure does not stop the others and is told" {
+    provide { std.sys.MemFs, Disk.ByStat, Stubborn, Progress.Silent, std.tasks.PoolTasks } {
+        for name in ["one", "stuck", "two"] { web(name)? }
+        let d = delete_now(rows_of(Filter { days: 180 })?)
+        assert d.removed == 2
+        assert d.kept.len() == 1 && d.kept[0].path == "/d/stuck/node_modules"
+        assert render_deletion(d, "/d").contains("stuck/node_modules: partly deleted, stopped at /d/stuck/node_modules/a")
+    }
+}
+
+test "only the exact word confirms" {
+    for (reply, want) in [("delete\n", true), ("  delete \n", true), ("\n", false), ("", false), ("y\n", false), ("DELETE\n", false), ("delete all\n", false)] {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(reply)
+            assert confirmed(3, 1_000_000) == want
+        }
+    }
+}

@@ -12,7 +12,7 @@ priv fn put(path: str, days: i64) needs { std.sys.Fs } fails { std.sys.IoError }
 
 priv fn idle_paths(root: str) -> Vec<str> needs { Disk, Progress, std.tasks.Tasks } fails { std.sys.IoError } {
     let s = scan(root, 4)?
-    let paths = [r.path.clone() for r in idle_rows(s, root, NOW, 180, 4)]
+    let paths = [r.path.clone() for r in idle_rows(s, Filter { days: 180 }, root, NOW, 4)]
     paths.sort()
     paths
 }
@@ -103,7 +103,7 @@ test "the lockfile is looked up to the project root and no further" {
         put("/d/mono/other/.git/logs/HEAD", 400)?
         put("/d/mono/other/package.json", 400)?
         put("/d/mono/other/node_modules/x/i.js", 400)?
-        let rows = idle_rows(scan("/d", 4)?, "/d", NOW, 180, 4)
+        let rows = idle_rows(scan("/d", 4)?, Filter { days: 180 }, "/d", NOW, 4)
         assert rows.len() == 2
         for r in rows { assert r.locked == r.path.contains("/pkgs/a/") }
     }

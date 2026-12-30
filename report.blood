@@ -7,6 +7,8 @@ pub const DAY_NS: i64 = 86_400_000_000_000
 pub struct Row {
     pub path: str
     pub kind: Kind
+    /// The root of the project it belongs to.
+    pub project: str
     pub locked: bool
     pub idle_days: u64
     pub size: Size
@@ -22,15 +24,47 @@ pub fn Project.is_idle(p: Project, now_ns: i64, days: u64) -> bool {
     !p.incomplete && p.latest_ns > 0 && idle_days(p.latest_ns, now_ns) >= days
 }
 
+/// Which directories a run is about.
+pub struct Filter {
+    /// Only projects idle for at least this many days.
+    pub days: u64
+    pub only: Option<Kind> = .None
+    /// Whole paths; everything under them is left out.
+    pub exclude: Vec<str> = []
+}
+
+/// Whether `path` is `dir` or inside it. Compares whole names: `a/bc` is not under `a/b`.
+pub fn is_under(path: str, dir: str) -> bool {
+    path == dir || dir == "/" || path.starts_with("$dir/")
+}
+
+priv fn Filter.allows(f: Filter, a: Artifact) -> bool {
+    if f.only is .Some(kind) && a.kind != kind { return false }
+    for dir in f.exclude { if is_under(a.path, dir) { return false } }
+    true
+}
+
+/// The first exclusion that covers no dependency directory at all. It is most likely misspelled,
+/// and ignoring it would mean deleting what someone asked to keep.
+pub fn useless_exclusion(s: Scan, f: Filter) -> Option<str> {
+    for dir in f.exclude {
+        let used = false
+        for a in s.artifacts { used = used || is_under(a.path, dir) }
+        if !used { return .Some(dir.clone()) }
+    }
+    .None
+}
+
 /// Measures only the directories of idle projects, largest first. `root` is only for progress.
-pub fn idle_rows(s: Scan, root: str, now_ns: i64, days: u64, workers: u64) -> Vec<Row> needs { Disk, Progress, std.tasks.Tasks } {
-    let idle = [i for i in 0..s.artifacts.len() if s.projects[s.artifacts[i].project].is_idle(now_ns, days)]
+pub fn idle_rows(s: Scan, f: Filter, root: str, now_ns: i64, workers: u64) -> Vec<Row> needs { Disk, Progress, std.tasks.Tasks } {
+    let idle = [i for i in 0..s.artifacts.len() if f.allows(s.artifacts[i]) && s.projects[s.artifacts[i].project].is_idle(now_ns, f.days)]
     let sizes = measure([s.artifacts[i].path.clone() for i in idle], root, workers)
     let rows: Vec<Row> = []
     for k in 0..idle.len() {
         let i = idle[k]
         rows.push(Row {
-            path: s.artifacts[i].path.clone(), kind: s.artifacts[i].kind, locked: s.artifacts[i].locked,
+            path: s.artifacts[i].path.clone(), kind: s.artifacts[i].kind,
+            project: s.projects[s.artifacts[i].project].path.clone(), locked: s.artifacts[i].locked,
             idle_days: idle_days(s.projects[s.artifacts[i].project].latest_ns, now_ns), size: sizes[k],
         })
     }
@@ -87,24 +121,27 @@ priv fn pad(s: str, width: u64) -> str {
 }
 
 /// The full report. `limit` 0 shows every row.
-pub fn render(s: Scan, rows: Vec<Row>, root: str, days: u64, limit: u64) -> str {
+pub fn render(s: Scan, rows: Vec<Row>, root: str, days: u64, limit: u64, deleting: bool) -> str {
     let total: u64 = 0
     let partial = false
     let unlocked: u64 = 0
+    let irreplaceable: u64 = 0
     for r in rows {
         total += r.size.bytes
         partial = partial || r.size.partial
         if !r.locked { unlocked += 1 }
+        if r.size.irreplaceable { irreplaceable += 1 }
     }
-    let out = "sangria: $root (report only, nothing is deleted)\n"
+    let note = if deleting { "" } else { " (report only, nothing is deleted)" }
+    let out = "sangria: ${printable(root)}$note\n"
     out.push("${count(s.projects.len(), "project", "projects")}, ")
     out.push("${count(s.artifacts.len(), "dependency directory", "dependency directories")}, ")
     out.push("${rows.len()} in projects idle for ${count(days, "day", "days")} or more\n\n")
     let shown = if limit == 0 || limit > rows.len() { rows.len() } else { limit }
     for i in 0..shown {
         if rows.get_view(i) is .Some(r) {
-            let mark = if r.locked { " " } else { "!" }
-            out.push("${pad(human(r.size.bytes), 9)}  ${r.kind.label()}  ${pad(age(r.idle_days), 9)}  $mark ${std.path.relative(root, r.path)}\n")
+            let mark = if r.size.irreplaceable { "K" } else if r.locked { " " } else { "!" }
+            out.push("${pad(human(r.size.bytes), 9)}  ${r.kind.label()}  ${pad(age(r.idle_days), 9)}  $mark ${printable(std.path.relative(root, r.path))}\n")
         }
     }
     if shown < rows.len() { out.push("  ... and ${rows.len() - shown} more (use --all)\n") }
@@ -112,9 +149,10 @@ pub fn render(s: Scan, rows: Vec<Row>, root: str, days: u64, limit: u64) -> str 
     out.push("Reclaimable: ${human(total)}\n")
     if partial { out.push("Some directories could not be fully measured: the total is too low.\n") }
     if unlocked > 0 { out.push("! $unlocked without a lockfile: reinstalling may change versions.\n") }
+    if irreplaceable > 0 { out.push("K $irreplaceable with keys or a wallet inside: never deleted.\n") }
     if s.orphans > 0 { out.push("${s.orphans} node_modules without a package.json next to them: ignored.\n") }
     if s.errors.len() > 0 {
-        out.push("${count(s.errors.len(), "unreadable path", "unreadable paths")}; affected projects are never treated as idle. First: ${s.errors[0]}\n")
+        out.push("${count(s.errors.len(), "unreadable path", "unreadable paths")}; affected projects are never treated as idle. First: ${printable(s.errors[0])}\n")
     }
     out
 }

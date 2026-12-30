@@ -17,14 +17,14 @@ pub struct Found {
     pub path: str = ""
 }
 
-/// Where measuring is.
+/// Where measuring or deleting is.
 pub struct Step {
-    /// Directories already measured, out of `total`.
+    /// Directories already dealt with, out of `total`.
     pub done: u64 = 0
     pub total: u64 = 0
-    /// Reclaimable bytes found so far.
+    /// Bytes they hold.
     pub bytes: u64 = 0
-    /// The directory being measured, relative to the scan root.
+    /// The current directory, relative to the scan root.
     pub path: str = ""
 }
 
@@ -33,6 +33,8 @@ pub shareable service Progress {
     fn scanning(found: Found);
     /// Adding up sizes.
     fn measuring(step: Step);
+    /// Deleting; `step.bytes` is what is already gone.
+    fn deleting(step: Step);
     /// Erases the line, so the report starts clean.
     fn finish();
 }
@@ -41,6 +43,7 @@ pub shareable service Progress {
 pub layer Progress.Silent: Progress {
     fn scanning(_found: Found) { () }
     fn measuring(_step: Step) { () }
+    fn deleting(_step: Step) { () }
     fn finish() { () }
 }
 
@@ -60,7 +63,10 @@ pub layer Progress.Line: Progress needs { std.sys.Stdio, std.sys.Clock, Columns 
         if next_frame(state) is .Some(frame) { redraw(scan_line(frame, found, Columns.now())) }
     }
     fn measuring(step: Step) {
-        if next_frame(state) is .Some(frame) { redraw(measure_line(frame, step, Columns.now())) }
+        if next_frame(state) is .Some(frame) { redraw(step_line(frame, "Measuring", step, Columns.now())) }
+    }
+    fn deleting(step: Step) {
+        if next_frame(state) is .Some(frame) { redraw(step_line(frame, "Deleting", step, Columns.now())) }
     }
     fn finish() { redraw("") }
 }
@@ -127,10 +133,13 @@ pub fn scan_line(frame: u64, found: Found, width: u64) -> str {
     fit("${spinner(frame)} Scanning  ${bar(percent)} $percent%  $totals  ${found.path}", width)
 }
 
-pub fn measure_line(frame: u64, step: Step, width: u64) -> str {
+pub fn step_line(frame: u64, verb: str, step: Step, width: u64) -> str {
     let percent = if step.total == 0 { 0 } else { step.done * 100 / step.total }
-    fit("${spinner(frame)} Measuring ${bar(percent)} ${step.done}/${step.total}  ${human(step.bytes)}  ${step.path}", width)
+    fit("${spinner(frame)} $verb ${bar(percent)} ${step.done}/${step.total}  ${human(step.bytes)}  ${step.path}", width)
 }
+
+/// `s` with control characters made harmless, whole.
+pub fn printable(s: str) -> str { fit(s, std.u64.MAX) }
 
 /// Cuts `s` to `width` columns, ending in `...` when something was cut. Control characters become
 /// `?`: a file name must not be able to move the cursor or start a new line.

@@ -1,0 +1,103 @@
+/// Deleting what the report listed. Every directory is judged again right before it goes, and only
+/// code that `needs { Remover }` can delete anything at all.
+namespace sangria
+
+pub shareable service Remover {
+    /// Deletes the whole tree at `path`, for good. Symlinks inside are unlinked, never followed.
+    fn remove_tree(path: str) fails { std.sys.IoError };
+}
+
+pub layer Remover.Live: Remover needs { std.sys.Fs } {
+    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)? }
+}
+
+/// Why a directory from the report was left alone.
+pub struct Kept {
+    pub path: str
+    pub reason: str
+}
+
+pub struct Deletion {
+    pub removed: u64 = 0
+    /// What the removed directories measured.
+    pub bytes: u64 = 0
+    pub kept: Vec<Kept> = []
+}
+
+/// Whether `--delete` may take this row at all.
+pub fn Row.deletable(r: Row, include_unlocked: bool) -> bool {
+    !r.size.irreplaceable && (r.locked || include_unlocked)
+}
+
+/// What still holds about `r` now, or why it must stay. The project is scanned again: between the
+/// report and the answer to the prompt anything may have happened.
+priv fn objection(r: Row, now_ns: i64, days: u64) -> Option<str> needs { Disk, std.tasks.Tasks } {
+    let again = provide { Progress.Silent } { try scan(r.project, 1) }
+    let .Ok(s) = again else { return .Some("its project can no longer be read") }
+    let .Some(p) = s.projects.get_view(0) else { return .Some("its project is gone") }
+    if p.incomplete { return .Some("part of its project can no longer be read") }
+    if !p.is_idle(now_ns, days) { return .Some("its project was used just now") }
+    for a in s.artifacts {
+        if a.project == 0 && a.path == r.path && a.kind == r.kind {
+            return if r.locked && !a.locked { .Some("its lockfile is gone") } else { .None }
+        }
+    }
+    .Some("it is no longer a dependency directory")
+}
+
+priv struct Deleting {
+    result: Deletion
+    step: Step
+}
+
+/// Deletes `rows`, carrying on past the ones that fail.
+pub fn delete_all(rows: Vec<Row>, base: str, now_ns: i64, days: u64, workers: u64) -> Deletion
+    needs { Disk, Remover, Progress, std.tasks.Tasks } {
+    let state = Mutex.new(Deleting { result: Deletion {}, step: Step { total: rows.len() } })
+    std.tasks.for_n_unordered(rows.len(), workers) { i =>
+        let path = rows[i].path
+        let problem = objection(rows[i], now_ns, days)
+        if problem.is_none() {
+            state.with { mut st =>
+                st.step.path = std.path.relative(base, path)
+                Progress.deleting(st.step)
+            }
+            problem = try { Remover.remove_tree(path)?; Option<str>.None } catch {
+                std.sys.IoError { path: at, kind } => .Some("partly deleted, stopped at $at: $kind"),
+            }
+        }
+        state.with { mut st =>
+            if problem is .Some(reason) {
+                st.result.kept.push(Kept { path: path.clone(), reason: reason.clone() })
+            } else {
+                st.result.removed += 1
+                st.result.bytes += rows[i].size.bytes
+                st.step.bytes += rows[i].size.bytes
+            }
+            st.step.done += 1
+            Progress.deleting(st.step)
+        }
+    }
+    let result = Mutex.into_inner(move state).result
+    result.kept.sort_by { a, b => a.path.cmp(b.path) }
+    result
+}
+
+/// What deleting did, for a person.
+pub fn render_deletion(d: Deletion, base: str) -> str {
+    let out = "Deleted ${count(d.removed, "directory", "directories")}, ${human(d.bytes)}.\n"
+    if d.kept.len() > 0 { out.push("Not deleted:\n") }
+    for k in d.kept { out.push("  ${printable(std.path.relative(base, k.path))}: ${printable(k.reason)}\n") }
+    out
+}
+
+/// Asks on standard error and answers whether the reply was exactly `delete`.
+pub fn confirmed(targets: u64, bytes: u64) -> bool needs { std.sys.Stdio } {
+    let question = "Permanently delete ${count(targets, "directory", "directories")} (${human(bytes)})? Type \"delete\" to confirm: "
+    let reply = std.bytes.Bytes.new()
+    try {
+        std.sys.Stdio.write_err_bytes(question)?
+        let _ = std.sys.Stdio.read_in(mut reply)?
+    } catch { std.sys.IoError { .. } => return false }
+    (reply.to_str() ?? "").trim() == "delete"
+}

@@ -195,6 +195,14 @@ pub struct Size {
     pub bytes: u64 = 0
     /// Not everything could be read, so `bytes` is too low.
     pub partial: bool = false
+    /// Holds keys or a wallet, which nothing can generate again.
+    pub irreplaceable: bool = false
+}
+
+/// Files some tools leave inside build output although they are not output: Anchor keeps program
+/// keys in `target/deploy`, and a node run from a test keeps its wallet there.
+priv fn is_irreplaceable(name: str) -> bool {
+    name.ends_with("-keypair.json") || name == "wallet.dat"
 }
 
 /// A directory to add up, inside the `tree`-th of the trees being measured.
@@ -239,6 +247,7 @@ pub fn measure(roots: Vec<str>, base: str, workers: u64) -> Vec<Size> needs { Di
                             match e.kind {
                                 .Dir => below.push(Part { tree: part.tree, path: std.path.join(part.path, e.name) }),
                                 .File => {
+                                    if is_irreplaceable(e.name) { st.trees[part.tree].size.irreplaceable = true }
                                     if e.unreadable { st.trees[part.tree].size.partial = true }
                                     else if e.nlink <= 1 { bytes += e.bytes }
                                     else {
