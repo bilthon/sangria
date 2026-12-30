@@ -1,4 +1,4 @@
-# sangria
+<h1 align="center"><img src="assets/logo.png" alt="sangria" width="420"></h1>
 
 Bloodletting for your disk: finds `node_modules` and Rust `target` directories in projects nobody
 has touched for months, tells you how much space they take, and deletes them if you ask it to.
