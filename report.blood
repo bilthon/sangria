@@ -23,24 +23,28 @@ pub fn Project.is_idle(p: Project, now_ns: i64, days: u64) -> bool {
 }
 
 /// Measures only the directories of idle projects, largest first. `root` is only for progress.
-pub fn idle_rows(s: Scan, root: str, now_ns: i64, days: u64) -> Vec<Row> needs { std.sys.Fs, Progress } {
-    // Choosing first gives the progress bar its total.
+pub fn idle_rows(s: Scan, root: str, now_ns: i64, days: u64, workers: u64) -> Vec<Row> needs { Disk, Progress, std.tasks.Tasks } {
     let idle = [i for i in 0..s.artifacts.len() if s.projects[s.artifacts[i].project].is_idle(now_ns, days)]
+    let sizes = measure([s.artifacts[i].path.clone() for i in idle], root, workers)
     let rows: Vec<Row> = []
-    let step = Step { done: 0, total: idle.len(), bytes: 0, path: "" }
-    for i in idle {
-        let path = s.artifacts[i].path.clone()
-        step.path = std.path.relative(root, path)
-        let size = measure(path, step)
-        step.done += 1
-        step.bytes += size.bytes
+    for k in 0..idle.len() {
+        let i = idle[k]
         rows.push(Row {
-            path: move path, kind: s.artifacts[i].kind, locked: s.artifacts[i].locked,
-            idle_days: idle_days(s.projects[s.artifacts[i].project].latest_ns, now_ns), size,
+            path: s.artifacts[i].path.clone(), kind: s.artifacts[i].kind, locked: s.artifacts[i].locked,
+            idle_days: idle_days(s.projects[s.artifacts[i].project].latest_ns, now_ns), size: sizes[k],
         })
     }
-    rows.sort_by { a, b => b.size.bytes.cmp(a.size.bytes) }
+    // Workers find things in any order: the path settles ties, so two runs print the same.
+    rows.sort_by { a, b => if a.size.bytes == b.size.bytes { a.path.cmp(b.path) } else { b.size.bytes.cmp(a.size.bytes) } }
     rows
+}
+
+/// `850ms`, `12.3s` or `1m 21s`.
+pub fn duration(ns: u64) -> str {
+    let ms = ns / 1_000_000
+    if ms < 1_000 { "${ms}ms" }
+    else if ms < 60_000 { "${ms / 1_000}.${ms % 1_000 / 100}s" }
+    else { "${ms / 60_000}m ${ms % 60_000 / 1_000}s" }
 }
 
 /// `1.7 GB`, in decimal units like Finder shows them.

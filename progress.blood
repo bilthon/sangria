@@ -1,5 +1,5 @@
 /// Live feedback while sangria works: one terminal line, redrawn in place and erased at the end.
-/// `scan` and `measure` only say where they are; the layer decides what to draw and how often.
+/// `scan` and `measure` only say where they are, one worker at a time; the layer decides what to draw and how often.
 namespace sangria
 
 /// The whole scan, as a number that divides well. How many directories there are is only known at
@@ -20,19 +20,19 @@ pub struct Found {
 /// Where measuring is.
 pub struct Step {
     /// Directories already measured, out of `total`.
-    pub done: u64
-    pub total: u64
+    pub done: u64 = 0
+    pub total: u64 = 0
     /// Reclaimable bytes found so far.
-    pub bytes: u64
+    pub bytes: u64 = 0
     /// The directory being measured, relative to the scan root.
-    pub path: str
+    pub path: str = ""
 }
 
-pub service Progress {
+pub shareable service Progress {
     /// Looking for projects.
     fn scanning(found: Found);
-    /// Adding up sizes; `extra` is what the current directory has added so far.
-    fn measuring(step: Step, extra: u64);
+    /// Adding up sizes.
+    fn measuring(step: Step);
     /// Erases the line, so the report starts clean.
     fn finish();
 }
@@ -40,7 +40,7 @@ pub service Progress {
 /// Draws nothing: for tests, pipes and dumb terminals.
 pub layer Progress.Silent: Progress {
     fn scanning(_found: Found) { () }
-    fn measuring(_step: Step, _extra: u64) { () }
+    fn measuring(_step: Step) { () }
     fn finish() { () }
 }
 
@@ -54,13 +54,13 @@ priv struct Drawn {
 }
 
 /// Draws on standard error, so standard output only ever carries the report.
-pub layer Progress.Line: Progress needs { std.sys.Stdio, std.sys.Clock, std.sys.Tty } {
-    let state: Shared<Mutex<Drawn>> = Shared.new_mutex<Drawn>(Drawn { frame: 0, last_ns: .None })
+pub layer Progress.Line: Progress needs { std.sys.Stdio, std.sys.Clock, Columns } {
+    let state: Shared<Mutex<Drawn>> = Shared.new_mutex<Drawn>(Drawn { frame: 0, last_ns: Option<u64>.None })
     fn scanning(found: Found) {
-        if next_frame(state) is .Some(frame) { redraw(scan_line(frame, found, line_width())) }
+        if next_frame(state) is .Some(frame) { redraw(scan_line(frame, found, Columns.now())) }
     }
-    fn measuring(step: Step, extra: u64) {
-        if next_frame(state) is .Some(frame) { redraw(measure_line(frame, step, extra, line_width())) }
+    fn measuring(step: Step) {
+        if next_frame(state) is .Some(frame) { redraw(measure_line(frame, step, Columns.now())) }
     }
     fn finish() { redraw("") }
 }
@@ -89,14 +89,17 @@ priv fn redraw(line: str) needs { std.sys.Stdio } {
     let _ = try std.sys.Stdio.write_err_bytes("\r$line\x1b[K")
 }
 
-/// Columns a line may use. One is left free so the terminal never wraps, and it is asked on every
-/// frame so that resizing the window works.
-priv fn line_width() -> u64 needs { std.sys.Tty } {
-    // Descriptor 2 is only borrowed: `into_raw` hands it back unclosed.
-    let fd = std.os.from_raw(2)
-    let size = (try std.sys.Tty.winsize(fd)).ok()
-    let _ = std.os.into_raw(move fd)
-    if size is .Some(ws) && ws.cols > 1 { ws.cols.to_u64() - 1 } else { 79 }
+/// How many columns a line may use, asked on every frame so that resizing the window works.
+pub shareable service Columns {
+    fn now() -> u64;
+}
+
+/// Standard error's terminal, leaving one column free so that it never wraps.
+pub layer Columns.Live: Columns needs { std.os.Libc } {
+    fn now() -> u64 {
+        let size = (try std.os.term_winsize(2)).ok()
+        if size is .Some(ws) && ws.cols > 1 { ws.cols.to_u64() - 1 } else { 79 }
+    }
 }
 
 priv fn spinner(frame: u64) -> str {
@@ -124,9 +127,9 @@ pub fn scan_line(frame: u64, found: Found, width: u64) -> str {
     fit("${spinner(frame)} Scanning  ${bar(percent)} $percent%  $totals  ${found.path}", width)
 }
 
-pub fn measure_line(frame: u64, step: Step, extra: u64, width: u64) -> str {
+pub fn measure_line(frame: u64, step: Step, width: u64) -> str {
     let percent = if step.total == 0 { 0 } else { step.done * 100 / step.total }
-    fit("${spinner(frame)} Measuring ${bar(percent)} ${step.done}/${step.total}  ${human(step.bytes + extra)}  ${step.path}", width)
+    fit("${spinner(frame)} Measuring ${bar(percent)} ${step.done}/${step.total}  ${human(step.bytes)}  ${step.path}", width)
 }
 
 /// Cuts `s` to `width` columns, ending in `...` when something was cut. Control characters become

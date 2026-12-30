@@ -1,0 +1,124 @@
+/// Reading directories, metadata included. On macOS one `getattrlistbulk(2)` call answers for a
+/// whole batch of entries, where a listing plus one `lstat` per file needs a call for each.
+namespace sangria
+
+/// One entry of a directory, described without following symlinks.
+pub struct Entry {
+    pub name: str
+    pub kind: std.sys.FileKind
+    /// Files only: ns since 1970.
+    pub modified_ns: i64 = 0
+    /// Files only: space taken on disk.
+    pub bytes: u64 = 0
+    pub dev: u64 = 0
+    pub inode: u64 = 0
+    pub nlink: u64 = 1
+    /// The entry exists but its metadata could not be read.
+    pub unreadable: bool = false
+}
+
+pub shareable service Disk {
+    /// What `dir` holds, without `.` and `..`.
+    fn list(dir: str) -> Vec<Entry> fails { std.sys.IoError };
+    /// When `path` last changed, or `.None` when it does not exist.
+    fn modified(path: str) -> Option<i64> fails { std.sys.IoError };
+}
+
+/// APFS and ext4 allocate 4 KiB blocks.
+priv const BLOCK: u64 = 4096
+
+priv fn modified_at(path: str) -> Option<i64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.stat(path)?.modified.ns) } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => .None,
+        _ => ?,
+    }
+}
+
+/// A listing plus one `lstat` per file. Works everywhere, in-memory file systems included.
+pub fn list_by_stat(dir: str) -> Vec<Entry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Entry> = []
+    for e in std.sys.Fs.list(dir)? {
+        if !(e.kind is .File) {
+            out.push(Entry { name: e.name.clone(), kind: e.kind })
+            continue
+        }
+        try {
+            let st = std.sys.Fs.stat(std.path.join(dir, e.name))?
+            out.push(Entry {
+                name: e.name.clone(), kind: e.kind, modified_ns: st.modified.ns,
+                bytes: (st.len + BLOCK - 1) / BLOCK * BLOCK,
+                dev: st.dev, inode: st.inode, nlink: st.nlink,
+            })
+        } catch {
+            // Deleted since the listing: nothing to describe.
+            std.sys.IoError { kind, .. } if kind is .NotFound => {},
+            std.sys.IoError { .. } => out.push(Entry { name: e.name.clone(), kind: e.kind, unreadable: true }),
+        }
+    }
+    out
+}
+
+pub layer Disk.ByStat: Disk needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<Entry> fails { std.sys.IoError } { list_by_stat(dir)? }
+    fn modified(path: str) -> Option<i64> fails { std.sys.IoError } { modified_at(path)? }
+}
+
+/// The fast way on macOS, `list_by_stat` elsewhere and on volumes that refuse bulk reads.
+pub layer Disk.Native: Disk needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys } {
+    fn list(dir: str) -> Vec<Entry> fails { std.sys.IoError } {
+        if std.os.target() is .MacOs {
+            let bulk = try { list_in_bulk(dir)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, dir) }
+            if bulk is .Some(_) { return bulk ?? [] }
+        }
+        list_by_stat(dir)?
+    }
+    fn modified(path: str) -> Option<i64> fails { std.sys.IoError } { modified_at(path)? }
+}
+
+/// What one kernel read may fill: whole records, a few hundred entries.
+priv const CHUNK: u64 = 65_536
+
+/// `.None` when the volume cannot answer in bulk, or answered for some entry only in part.
+priv fn list_in_bulk(dir: str) -> Option<Vec<Entry>> needs { std.os.Libc, walk.DarwinBulkSys } fails { std.os.Errno } {
+    let fd = std.os.DirFd.open_dir(dir)?
+    defer std.os.DirFd.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    let count: i32 = match walk.bulk_try_first_chunk(fd, .Metadata, mut buf, CHUNK)? {
+        .Unsupported => return .None,
+        .Count(n) => n,
+    }
+    let out: Vec<Entry> = []
+    while count > 0 {
+        if !decode_chunk(buf.view_of(), count.to_u64(), mut out) { return .None }
+        count = walk.bulk_read_dir_chunk(fd, .Metadata, mut buf, CHUNK)?
+    }
+    .Some(out)
+}
+
+/// Appends the `count` records in `raw`. False when one is incomplete and the caller should stat.
+pub fn decode_chunk(raw: [u8], count: u64, mut out: Vec<Entry>) -> bool {
+    let at: u64 = 0
+    for _i in 0..count {
+        match walk.bulk_decode_rec(raw, at, 0) {
+            .DotSkip { rec_end } => { at = rec_end },
+            .Truncated | .Malformed { .. } => return false,
+            .Entry { rec_end, noff, raw_len, entry_err, ret_cmn, objtype, ret_file, dev, ino, nlink, mtime_ns, dsize, .. } => {
+                at = rec_end
+                if entry_err != 0 || objtype == 0 { return false }
+                let kind = walk.darwin_objtype_kind(objtype)
+                let has_time = ret_cmn & walk.DARWIN_ATTR_CMN_MODTIME != 0
+                let has_size = ret_file & walk.DARWIN_FILE_ATTRS_REQUIRED == walk.DARWIN_FILE_ATTRS_REQUIRED
+                if kind is .File && !(has_time && has_size) { return false }
+                // Like `std.sys.Fs.list`, names that are not UTF-8 are left out.
+                let name = (try std.bytes.to_str(raw[noff..noff + raw_len])).ok()
+                if name is .Some(text) {
+                    out.push(Entry {
+                        name: text.clone(), kind, modified_ns: mtime_ns, bytes: dsize,
+                        dev, inode: ino, nlink: nlink.to_u64(),
+                    })
+                }
+            },
+        }
+    }
+    true
+}

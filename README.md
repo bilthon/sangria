@@ -11,7 +11,8 @@ blood build -o sangria
 ```
 
 While it works, one line on standard error shows how far it got and where it is. It is erased
-before the report, and it is not drawn when standard error is not a terminal.
+before the report, and it is not drawn when standard error is not a terminal. The time it took
+goes to standard error too.
 
 ## Rules
 
@@ -21,6 +22,12 @@ before the report, and it is not drawn when standard error is not a terminal.
 - If any part of a project could not be read, it is never treated as idle.
 - `!` means there is no lockfile: reinstalling may change versions.
 - Symlinks are never followed.
+
+## Speed
+
+Directories are read by one worker per CPU (`--jobs N` to change it). On macOS each one is read
+with `getattrlistbulk(2)`, which returns names, dates and sizes together instead of needing one
+call per file.
 
 ## Limits
 

@@ -60,7 +60,7 @@ priv struct Markers {
     cargo_lock: bool = false
 }
 
-priv fn markers(entries: Vec<std.sys.DirEntry>) -> Markers {
+priv fn markers(entries: Vec<Entry>) -> Markers {
     let m = Markers {}
     for e in entries {
         match e.name {
@@ -92,80 +92,100 @@ priv fn Scan.note_error(mut s: Scan, path: str, project: Option<u64>) {
     if project is .Some(i) { s.projects[i].incomplete = true }
 }
 
-/// Counts `path`'s date as project activity. A file that is already gone does not count.
-priv fn Scan.touch(mut s: Scan, project: u64, path: str) needs { std.sys.Fs } {
-    try {
-        let ns = std.sys.Fs.stat(path)?.modified.ns
-        if ns > s.projects[project].latest_ns { s.projects[project].latest_ns = ns }
-    } catch {
-        std.sys.IoError { kind, .. } if kind is .NotFound => {},
-        std.sys.IoError { .. } => s.note_error(path, .Some(project)),
+/// The scan so far, shared by the workers.
+priv struct Scanning {
+    scan: Scan
+    found: Found
+}
+
+/// Adds one listed directory to the scan and answers the ones below it still to visit. `ref_ns` is
+/// when git last moved a ref here, if this is a repository.
+priv fn Scanning.add(mut st: Scanning, v: Visit, entries: Vec<Entry>, ref_ns: Option<i64>) -> Vec<Visit> {
+    let m = markers(entries)
+    let project = v.project
+    let node_lock = v.node_lock || m.node_lock
+    let cargo_lock = v.cargo_lock || m.cargo_lock
+    if m.git || (project.is_none() && (m.package_json || m.cargo_toml)) {
+        project = .Some(st.scan.projects.len())
+        st.scan.projects.push(Project { path: v.path.clone(), latest_ns: 0, incomplete: false })
+        // A nested repo does not inherit the outer one's lockfile.
+        node_lock = m.node_lock
+        cargo_lock = m.cargo_lock
     }
+    let latest_ns = ref_ns ?? 0
+    let below: Vec<Visit> = []
+    for e in entries {
+        match e.kind {
+            .Dir => {
+                if e.name == ".git" || is_cache_dir(e.name) { continue }
+                let path = std.path.join(v.path, e.name)
+                if e.name == "node_modules" {
+                    if m.package_json && project is .Some(p) {
+                        st.scan.artifacts.push(Artifact { path: move path, kind: .Node, project: p, locked: node_lock })
+                    } else {
+                        st.scan.orphans += 1
+                    }
+                } else if e.name == "target" && m.cargo_toml && project is .Some(p) {
+                    st.scan.artifacts.push(Artifact { path: move path, kind: .Rust, project: p, locked: cargo_lock })
+                } else {
+                    below.push(Visit { path: move path, project, node_lock, cargo_lock, share: 0 })
+                }
+            },
+            .File => {
+                if e.unreadable { st.scan.note_error(std.path.join(v.path, e.name), project) }
+                else if e.name != ".DS_Store" && e.modified_ns > latest_ns { latest_ns = e.modified_ns }
+            },
+            .Symlink | .Other => {},
+        }
+    }
+    if project is .Some(p) && latest_ns > st.scan.projects[p].latest_ns { st.scan.projects[p].latest_ns = latest_ns }
+    // What does not divide evenly counts as done, so that nothing is lost on the way to `WHOLE`.
+    let each = if below.is_empty() { 0 } else { v.share / below.len() }
+    st.found.done += v.share - each * below.len()
+    [Visit { share: each, ..b } for b in move below]
 }
 
 /// Walks `root` without following symlinks or entering dependencies.
-pub fn scan(root: str) -> Scan needs { std.sys.Fs, Progress } fails { std.sys.IoError } {
-    let s = Scan { projects: [], artifacts: [], errors: [], orphans: 0 }
+pub fn scan(root: str, workers: u64) -> Scan needs { Disk, Progress, std.tasks.Tasks } fails { std.sys.IoError } {
     // The root itself must be readable; below it, errors are recorded.
-    let _ = std.sys.Fs.list(root)?
-    let todo: Vec<Visit> = [Visit { path: root.clone(), project: .None, node_lock: false, cargo_lock: false, share: WHOLE }]
-    let found = Found {}
-    while (try todo.pop()).ok() is .Some(v) {
-        found.path = std.path.relative(root, v.path)
-        Progress.scanning(found)
-        let entries = try { std.sys.Fs.list(v.path)? } catch {
-            std.sys.IoError { .. } => {
-                s.note_error(v.path, v.project)
-                found.done += v.share
-                continue
-            },
-        }
-        let m = markers(entries)
-        let project = v.project
-        let node_lock = v.node_lock || m.node_lock
-        let cargo_lock = v.cargo_lock || m.cargo_lock
-        if m.git || (project.is_none() && (m.package_json || m.cargo_toml)) {
-            project = .Some(s.projects.len())
-            s.projects.push(Project { path: v.path.clone(), latest_ns: 0, incomplete: false })
-            // A nested repo does not inherit the outer one's lockfile.
-            node_lock = m.node_lock
-            cargo_lock = m.cargo_lock
-        }
-        let below: Vec<Visit> = []
-        for e in entries {
-            Progress.scanning(found)
-            let path = std.path.join(v.path, e.name)
-            match e.kind {
-                .Dir => {
-                    if e.name == ".git" {
-                        if project is .Some(p) { s.touch(p, std.path.join(path, "logs/HEAD")) }
-                    } else if e.name == "node_modules" {
-                        if m.package_json && project is .Some(p) {
-                            s.artifacts.push(Artifact { path: move path, kind: .Node, project: p, locked: node_lock })
-                        } else {
-                            s.orphans += 1
-                        }
-                    } else if e.name == "target" && m.cargo_toml && project is .Some(p) {
-                        s.artifacts.push(Artifact { path: move path, kind: .Rust, project: p, locked: cargo_lock })
-                    } else if !is_cache_dir(e.name) {
-                        below.push(Visit { path: move path, project, node_lock, cargo_lock, share: 0 })
-                    }
-                },
-                .File => {
-                    if e.name != ".DS_Store" && project is .Some(p) { s.touch(p, path) }
-                },
-                .Symlink | .Other => {},
+    let _ = Disk.list(root)?
+    let state = Mutex.new(Scanning {
+        scan: Scan { projects: [], artifacts: [], errors: [], orphans: 0 },
+        found: Found {},
+    })
+    let first: Vec<Visit> = [Visit { path: root.clone(), project: .None, node_lock: false, cargo_lock: false, share: WHOLE }]
+    let jobs = Jobs.new(move first)
+    std.tasks.for_n_unordered(workers, workers) { _w =>
+        while jobs.take() is .Some(v) {
+            // The slow part, reading the disk, happens outside the lock.
+            let listed = try Disk.list(v.path)
+            let is_repo = listed is .Ok(entries) && has_git_dir(entries)
+            let git_ref = if is_repo { try Disk.modified(std.path.join(v.path, ".git/logs/HEAD")) } else { Result<Option<i64>, std.sys.IoError>.Ok(.None) }
+            let below = state.with { mut st =>
+                let below = match listed {
+                    .Ok(entries) => st.add(v, entries, git_ref.ok() ?? .None),
+                    .Err(_) => {
+                        st.scan.note_error(v.path, v.project)
+                        st.found.done += v.share
+                        []
+                    },
+                }
+                st.found.projects = st.scan.projects.len()
+                st.found.artifacts = st.scan.artifacts.len()
+                st.found.path = std.path.relative(root, v.path)
+                Progress.scanning(st.found)
+                below
             }
+            jobs.finish(below)
         }
-        found.projects = s.projects.len()
-        found.artifacts = s.artifacts.len()
-        // What does not divide evenly counts as done, so that nothing is lost on the way to `WHOLE`.
-        let each = if below.is_empty() { 0 } else { v.share / below.len() }
-        found.done += v.share - each * below.len()
-        for b in move below { todo.push(Visit { share: each, ..b }) }
     }
-    Progress.scanning(found)
-    s
+    jobs.close()
+    Mutex.into_inner(move state).scan
+}
+
+priv fn has_git_dir(entries: Vec<Entry>) -> bool {
+    for e in entries { if e.kind is .Dir && e.name == ".git" { return true } }
+    false
 }
 
 /// What a directory takes up.
@@ -177,48 +197,74 @@ pub struct Size {
     pub partial: bool = false
 }
 
-/// APFS and ext4 allocate 4 KiB blocks.
-priv const BLOCK: u64 = 4096
+/// A directory to add up, inside the `tree`-th of the trees being measured.
+priv struct Part {
+    tree: u64
+    path: str
+}
 
-/// Adds up the files under `root`. A file with several hard links only counts when all of them are
-/// inside `root`: with one outside (pnpm's store, for example), deleting it frees nothing.
-/// `step` is only for progress.
-pub fn measure(root: str, step: Step) -> Size needs { std.sys.Fs, Progress } {
-    let size = Size {}
-    let links: Map<(u64, u64), u64> = Map.new()
-    let todo: Vec<str> = [root.clone()]
-    while (try todo.pop()).ok() is .Some(dir) {
-        let entries = try { std.sys.Fs.list(dir)? } catch {
-            std.sys.IoError { .. } => {
-                size.partial = true
-                continue
-            },
-        }
-        for e in entries {
-            // Per entry, not per directory: `target/debug/deps` alone can hold tens of thousands.
-            Progress.measuring(step, size.bytes)
-            let path = std.path.join(dir, e.name)
-            match e.kind {
-                .Dir => todo.push(move path),
-                .File => {
-                    try {
-                        let st = std.sys.Fs.stat(path)?
-                        let used = (st.len + BLOCK - 1) / BLOCK * BLOCK
-                        if st.nlink <= 1 {
-                            size.bytes += used
-                        } else {
-                            let id = (st.dev, st.inode)
-                            let seen = (links.get(id) ?? 0) + 1
-                            if seen == st.nlink { size.bytes += used }
-                            links.insert(id, seen)
+priv struct Tree {
+    size: Size = Size {}
+    /// Directories still to read.
+    pending: u64 = 1
+    /// How many links to each multiply linked file have turned up.
+    links: Map<(u64, u64), u64>
+}
+
+priv struct Measuring {
+    trees: Vec<Tree>
+    step: Step
+}
+
+/// Adds up the files under each of `roots`. A file with several hard links only counts when all of
+/// them are inside the same tree: with one outside (pnpm's store, for example), deleting the tree
+/// does not free it. `base` is only for progress.
+pub fn measure(roots: Vec<str>, base: str, workers: u64) -> Vec<Size> needs { Disk, Progress, std.tasks.Tasks } {
+    let state = Mutex.new(Measuring {
+        trees: [Tree { links: Map.new() } for _r in roots],
+        step: Step { total: roots.len() },
+    })
+    // Workers take from the end; start with the first root.
+    let first: Vec<Part> = [Part { tree: roots.len() - 1 - i, path: roots[roots.len() - 1 - i].clone() } for i in 0..roots.len()]
+    let jobs = Jobs.new(move first)
+    std.tasks.for_n_unordered(workers, workers) { _w =>
+        while jobs.take() is .Some(part) {
+            let listed = try Disk.list(part.path)
+            let below = state.with { mut st =>
+                let below: Vec<Part> = []
+                let bytes: u64 = 0
+                match listed {
+                    .Ok(entries) => {
+                        for e in entries {
+                            match e.kind {
+                                .Dir => below.push(Part { tree: part.tree, path: std.path.join(part.path, e.name) }),
+                                .File => {
+                                    if e.unreadable { st.trees[part.tree].size.partial = true }
+                                    else if e.nlink <= 1 { bytes += e.bytes }
+                                    else {
+                                        let id = (e.dev, e.inode)
+                                        let seen = (st.trees[part.tree].links.get(id) ?? 0) + 1
+                                        st.trees[part.tree].links.insert(id, seen)
+                                        if seen == e.nlink { bytes += e.bytes }
+                                    }
+                                },
+                                .Symlink | .Other => {},
+                            }
                         }
-                    } catch {
-                        std.sys.IoError { .. } => { size.partial = true },
-                    }
-                },
-                .Symlink | .Other => {},
+                    },
+                    .Err(_) => { st.trees[part.tree].size.partial = true },
+                }
+                st.trees[part.tree].size.bytes += bytes
+                st.trees[part.tree].pending = st.trees[part.tree].pending + below.len() - 1
+                if st.trees[part.tree].pending == 0 { st.step.done += 1 }
+                st.step.bytes += bytes
+                st.step.path = std.path.relative(base, roots[part.tree])
+                Progress.measuring(st.step)
+                below
             }
+            jobs.finish(below)
         }
     }
-    size
+    jobs.close()
+    [t.size for t in Mutex.into_inner(move state).trees]
 }

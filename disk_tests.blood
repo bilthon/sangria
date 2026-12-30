@@ -1,0 +1,84 @@
+namespace sangria
+
+priv fn by_name(move xs: Vec<Entry>) -> Vec<Entry> {
+    xs.sort_by { a, b => a.name.cmp(b.name) }
+    xs
+}
+
+/// Without `write_text`'s flush to stable storage: on macOS that waits for the drive, and 1500 of
+/// them take longer than a test may.
+priv fn put_fast(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+}
+
+/// A real directory with what listings get wrong: many entries, links of both kinds, odd names.
+priv fn fill(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..1500 { put_fast(std.path.join(root, "a-file-with-quite-a-long-name-to-fill-the-buffer-$i"), "x")? }
+    put_fast(std.path.join(root, "empty"), "")?
+    put_fast(std.path.join(root, "ñandú 日本"), "name")?
+    // This one is flushed: until then a file system may not have given it its space, which is measured.
+    std.sys.Fs.write(std.path.join(root, "big"), Vec.filled(1_000_000, 7))?
+    std.sys.Fs.make_dir_all(std.path.join(root, "sub/deeper"))?
+    put_fast(std.path.join(root, "sub/deeper/inner"), "x")?
+    std.sys.Fs.link_os(std.path.OsPath.from_str(std.path.join(root, "big")), std.path.OsPath.from_str(std.path.join(root, "sub/big-again")))?
+    std.sys.Fs.symlink("sub", std.path.join(root, "link-to-dir"))?
+    std.sys.Fs.symlink("nowhere", std.path.join(root, "dangling"))?
+}
+
+test "the native listing agrees with stat on a real disk" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, Disk.Native } {
+        let tmp = std.r#test.TempDir.with_prefix("sangria")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        fill(tmp.path())?
+        // `sub` too: a hard link seen from its other side.
+        for dir in [tmp.path().clone(), std.path.join(tmp.path(), "sub")] {
+            let native = by_name(Disk.list(dir)?)
+            let slow = by_name(list_by_stat(dir)?)
+            assert native.len() == slow.len()
+            for i in 0..native.len() {
+                assert native[i].name == slow[i].name
+                assert native[i].kind == slow[i].kind
+                if native[i].kind is .File {
+                    assert native[i].modified_ns == slow[i].modified_ns
+                    assert native[i].inode == slow[i].inode
+                    assert native[i].nlink == slow[i].nlink
+                }
+            }
+        }
+        assert (try Disk.list(std.path.join(tmp.path(), "missing"))).is_err()
+        assert Disk.modified(std.path.join(tmp.path(), "missing"))?.is_none()
+    }
+}
+
+/// On macOS the comparison above proves nothing if the bulk read quietly gave up.
+@target(os: "macos")
+test "macOS answers in bulk" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sangria")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        fill(tmp.path())?
+        let got = list_in_bulk(tmp.path())?
+        assert got is .Some(entries) && entries.len() == 1506
+    }
+}
+
+test "one worker and many measure the same" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, Disk.Native, Progress.Silent, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sangria")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        fill(tmp.path())?
+        let roots: Vec<str> = [tmp.path().clone(), std.path.join(tmp.path(), "sub"), std.path.join(tmp.path(), "missing")]
+        let one = measure(roots, tmp.path(), 1)
+        for workers in 2..9 {
+            let many = measure(roots, tmp.path(), workers)
+            for i in 0..roots.len() {
+                assert many[i].bytes == one[i].bytes
+                assert many[i].partial == one[i].partial
+            }
+        }
+        // `big` has a link outside `sub`: deleting `sub` alone would not free it.
+        assert one[0].bytes > 1_000_000
+        assert one[1].bytes < 100_000
+        assert one[2].partial
+    }
+}

@@ -1,0 +1,46 @@
+/// A queue several workers share while they walk a tree: every directory read may add more.
+namespace sangria
+
+priv struct Queue<J> {
+    /// A stack: going deep first keeps it short, and progress even.
+    todo: Vec<J>
+    /// Jobs waiting or being worked on.
+    pending: u64
+}
+
+pub linear struct Jobs<J> {
+    priv queue: Mutex<Queue<J>>
+    /// One token per job in `todo`: receiving it is what lets an idle worker sleep.
+    priv tokens: std.sync.Channel<()>
+}
+
+pub fn Jobs.new<J: std.Portable>(move first: Vec<J>) -> Jobs<J> {
+    let tokens: std.sync.Channel<()> = std.sync.Channel.new(0)
+    let count = first.len()
+    for _i in 0..count { let _ = tokens.try_send(()) }
+    if count == 0 { std.sync.Channel.close(tokens) }
+    Jobs { queue: Mutex.new(Queue<J> { todo: move first, pending: count }), tokens: move tokens }
+}
+
+/// The next job, waiting for one if others may still add it. `.None` once all are finished.
+pub fn Jobs.take<J: std.Portable + Storable>(jobs: Jobs<J>) -> Option<J> {
+    if (try jobs.tokens.recv()).is_err() { return .None }
+    jobs.queue.with { mut q => (try q.todo.pop()).ok() }
+}
+
+/// Ends a job taken with `take`, queueing the ones it led to.
+pub fn Jobs.finish<J: std.Portable + Clone>(jobs: Jobs<J>, more: Vec<J>) {
+    let done = jobs.queue.with { mut q =>
+        q.pending = q.pending + more.len() - 1
+        for m in more { q.todo.push(m.clone()) }
+        q.pending == 0
+    }
+    for _i in 0..more.len() { let _ = jobs.tokens.try_send(()) }
+    if done { std.sync.Channel.close(jobs.tokens) }
+}
+
+pub fn Jobs.close<J: std.Portable>(move jobs: Jobs<J>) {
+    let Jobs { queue, tokens } = move jobs
+    std.sync.Channel.release(move tokens)
+    let _ = Mutex.into_inner(move queue)
+}

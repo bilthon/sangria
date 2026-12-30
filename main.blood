@@ -9,16 +9,33 @@ pub struct Cli {
     pub days: u64,
     @cli.Command(short: "a", help: "Show every directory, not just the 25 largest")
     pub all: bool,
+    @cli.Command(short: "j", value_name: "N", help: "Directories to read at once (default: one per CPU)")
+    pub jobs: Option<u64>,
     @cli.Command(positional: true, value_name: "DIR", help: "Directory to scan (default: the current one)")
     pub dir: Option<str>,
 }
 
-/// Scans, measures and answers the report. The progress line is gone by the time it returns.
-priv fn build_report(c: Cli, root: str) -> str needs { std.sys.Fs, std.sys.Clock, Progress } fails { std.sys.IoError } {
+/// What a run found and how long each part took.
+priv struct Outcome {
+    report: str
+    scan_ns: u64
+    measure_ns: u64
+}
+
+/// Scans and measures. The progress line is gone by the time it returns.
+priv fn run(c: Cli, root: str) -> Outcome
+    needs { Disk, Progress, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     defer Progress.finish()
-    let s = scan(root)?
-    let rows = idle_rows(s, root, std.sys.Clock.wall().ns, c.days)
-    render(s, rows, root, c.days, if c.all { 0 } else { 25 })
+    let workers = std.num.max(c.jobs ?? std.tasks.Tasks.width(), 1)
+    let start = std.sys.Clock.now()
+    let s = scan(root, workers)?
+    let scanned = std.sys.Clock.now()
+    let rows = idle_rows(s, root, std.sys.Clock.wall().ns, c.days, workers)
+    let measured = std.sys.Clock.now()
+    Outcome {
+        report: render(s, rows, root, c.days, if c.all { 0 } else { 25 }),
+        scan_ns: scanned - start, measure_ns: measured - scanned,
+    }
 }
 
 /// A line can only be redrawn on a terminal that understands escape codes.
@@ -26,26 +43,30 @@ priv fn can_redraw() -> bool needs { std.sys.Stdio, std.sys.Env } {
     std.sys.Stdio.is_tty(2) && (std.sys.Env.var("TERM") ?? "dumb") != "dumb"
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Tty } {
-    try {
-        let c = cli.parse_versioned<Cli>("sangria", VERSION, std.os.args())?
-        let root = std.sys.Fs.resolve(c.dir ?? ".")?
-        let report = if can_redraw() {
-            provide { Progress.Line } { build_report(c, root)? }
-        } else {
-            std.sys.Stdio.eprintln("Scanning $root ...")
-            provide { Progress.Silent } { build_report(c, root)? }
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, Disk.Native, Columns.Live, std.tasks.PoolTasks } {
+        try {
+            let c = cli.parse_versioned<Cli>("sangria", VERSION, std.os.args())?
+            let root = std.sys.Fs.resolve(c.dir ?? ".")?
+            let o = if can_redraw() {
+                provide { Progress.Line } { run(c, root)? }
+            } else {
+                std.sys.Stdio.eprintln("Scanning $root ...")
+                provide { Progress.Silent } { run(c, root)? }
+            }
+            std.sys.Stdio.write_out(o.report)?
+            // Not part of the report: it differs on every run.
+            std.sys.Stdio.eprintln("Took ${duration(o.scan_ns + o.measure_ns)}: scanning ${duration(o.scan_ns)}, measuring ${duration(o.measure_ns)}")
+            0
+        } catch {
+            cli.Usage { message, code, .. } => {
+                if code == 0 { std.sys.Stdio.write_out(message) ?? () } else { std.sys.Stdio.eprintln(message) }
+                code
+            },
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("sangria: $path: $kind")
+                1
+            },
         }
-        std.sys.Stdio.write_out(report)?
-        0
-    } catch {
-        cli.Usage { message, code, .. } => {
-            if code == 0 { std.sys.Stdio.write_out(message) ?? () } else { std.sys.Stdio.eprintln(message) }
-            code
-        },
-        std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln("sangria: $path: $kind")
-            1
-        },
     }
 }

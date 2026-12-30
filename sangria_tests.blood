@@ -10,15 +10,15 @@ priv fn put(path: str, days: i64) needs { std.sys.Fs } fails { std.sys.IoError }
     std.sys.Fs.set_times(path, t, t)?
 }
 
-priv fn idle_paths(root: str) -> Vec<str> needs { std.sys.Fs, Progress } fails { std.sys.IoError } {
-    let s = scan(root)?
-    let paths = [r.path.clone() for r in idle_rows(s, root, NOW, 180)]
+priv fn idle_paths(root: str) -> Vec<str> needs { Disk, Progress, std.tasks.Tasks } fails { std.sys.IoError } {
+    let s = scan(root, 4)?
+    let paths = [r.path.clone() for r in idle_rows(s, root, NOW, 180, 4)]
     paths.sort()
     paths
 }
 
 test "flags node_modules and target in old projects" {
-    provide { std.sys.MemFs, Progress.Silent } {
+    provide { std.sys.MemFs, Disk.ByStat, Progress.Silent, std.tasks.PoolTasks } {
         put("/d/web/package.json", 400)?
         put("/d/web/package-lock.json", 400)?
         put("/d/web/node_modules/a/index.js", 400)?
@@ -29,7 +29,7 @@ test "flags node_modules and target in old projects" {
 }
 
 test "a recent source change protects the project" {
-    provide { std.sys.MemFs, Progress.Silent } {
+    provide { std.sys.MemFs, Disk.ByStat, Progress.Silent, std.tasks.PoolTasks } {
         put("/d/web/package.json", 400)?
         put("/d/web/src/deep/er/app.ts", 10)?
         put("/d/web/node_modules/a/index.js", 400)?
@@ -38,7 +38,7 @@ test "a recent source change protects the project" {
 }
 
 test "reinstalling dependencies is not activity" {
-    provide { std.sys.MemFs, Progress.Silent } {
+    provide { std.sys.MemFs, Disk.ByStat, Progress.Silent, std.tasks.PoolTasks } {
         put("/d/web/package.json", 400)?
         put("/d/web/node_modules/a/index.js", 1)?
         put("/d/web/.next/cache", 1)?
@@ -47,7 +47,7 @@ test "reinstalling dependencies is not activity" {
 }
 
 test "a recent commit protects the project" {
-    provide { std.sys.MemFs, Progress.Silent } {
+    provide { std.sys.MemFs, Disk.ByStat, Progress.Silent, std.tasks.PoolTasks } {
         put("/d/web/package.json", 400)?
         put("/d/web/.git/logs/HEAD", 5)?
         put("/d/web/node_modules/a/index.js", 400)?
@@ -56,7 +56,7 @@ test "a recent commit protects the project" {
 }
 
 test "in a monorepo, one active package protects them all" {
-    provide { std.sys.MemFs, Progress.Silent } {
+    provide { std.sys.MemFs, Disk.ByStat, Progress.Silent, std.tasks.PoolTasks } {
         put("/d/mono/.git/logs/HEAD", 400)?
         put("/d/mono/yarn.lock", 400)?
         put("/d/mono/old/package.json", 400)?
@@ -73,29 +73,29 @@ test "idle day boundaries are exact" {
 }
 
 test "nothing is flagged without a manifest next to it" {
-    provide { std.sys.MemFs, Progress.Silent } {
+    provide { std.sys.MemFs, Disk.ByStat, Progress.Silent, std.tasks.PoolTasks } {
         put("/d/app/.git/logs/HEAD", 400)?
         put("/d/app/target/source.txt", 400)?
         put("/d/app/node_modules/a/i.js", 400)?
-        let s = scan("/d")?
+        let s = scan("/d", 4)?
         assert s.artifacts.is_empty()
         assert s.orphans == 1
     }
 }
 
 test "what is inside node_modules is not a project" {
-    provide { std.sys.MemFs, Progress.Silent } {
+    provide { std.sys.MemFs, Disk.ByStat, Progress.Silent, std.tasks.PoolTasks } {
         put("/d/web/package.json", 400)?
         put("/d/web/node_modules/a/package.json", 400)?
         put("/d/web/node_modules/a/node_modules/b/i.js", 400)?
-        let s = scan("/d")?
+        let s = scan("/d", 4)?
         assert s.projects.len() == 1
         assert s.artifacts.len() == 1
     }
 }
 
 test "the lockfile is looked up to the project root and no further" {
-    provide { std.sys.MemFs, Progress.Silent } {
+    provide { std.sys.MemFs, Disk.ByStat, Progress.Silent, std.tasks.PoolTasks } {
         put("/d/mono/package.json", 400)?
         put("/d/mono/pnpm-lock.yaml", 400)?
         put("/d/mono/pkgs/a/package.json", 400)?
@@ -103,7 +103,7 @@ test "the lockfile is looked up to the project root and no further" {
         put("/d/mono/other/.git/logs/HEAD", 400)?
         put("/d/mono/other/package.json", 400)?
         put("/d/mono/other/node_modules/x/i.js", 400)?
-        let rows = idle_rows(scan("/d")?, "/d", NOW, 180)
+        let rows = idle_rows(scan("/d", 4)?, "/d", NOW, 180, 4)
         assert rows.len() == 2
         for r in rows { assert r.locked == r.path.contains("/pkgs/a/") }
     }
@@ -118,7 +118,7 @@ test "a project with failed reads or no date is never idle" {
 }
 
 test "scanning and measuring change nothing" {
-    provide { std.sys.MemFs, Progress.Silent } {
+    provide { std.sys.MemFs, Disk.ByStat, Progress.Silent, std.tasks.PoolTasks } {
         put("/d/web/package.json", 400)?
         put("/d/web/node_modules/a/i.js", 400)?
         let _ = idle_paths("/d")?
@@ -127,6 +127,9 @@ test "scanning and measuring change nothing" {
 }
 
 test "formatting" {
+    assert duration(850_000_000) == "850ms"
+    assert duration(12_345_000_000) == "12.3s"
+    assert duration(81_000_000_000) == "1m 21s"
     assert human(999) == "999 B"
     assert human(1_740_000_000) == "1.7 GB"
     assert human(4096) == "4.0 KB"
